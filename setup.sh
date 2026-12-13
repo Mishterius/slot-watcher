@@ -70,6 +70,8 @@ Safeguards against "quietly checking nothing":
   - bookable slots on the page always win over any "no slots" wording
   - Healthchecks.io is pinged only after a check that really worked, so it
     alerts after 60 min of silence OR 60 min of failing checks
+  - if an alert can't be delivered (ntfy down), Healthchecks is told "fail"
+    at once and e-mails you directly; the alert is retried every run
   - daily canary (20:02): the same code checks appointment types that have
     hundreds of free slots; if it can't see them, you get an alert
   - daily summary (20:02, silent push + e-mail): how many checks ran, what they found
@@ -209,6 +211,16 @@ def check_rows(rows: list[dict]) -> list[dict]:
     return [r for r in rows if r.get("status") in CHECK_STATUSES]
 
 
+def problem_already_reported(rows: list[dict]) -> bool:
+    """True if a push for the current error/unknown streak was delivered."""
+    for r in reversed(check_rows(rows)):
+        if r["status"] not in ("error", "unknown"):
+            return False
+        if r["notified"] == "yes":
+            return True
+    return False
+
+
 def last_free_push(rows: list[dict]) -> datetime | None:
     for r in reversed(check_rows(rows)):
         if r["status"] != "free":
@@ -258,7 +270,8 @@ def safe_check(concern: int, must_show: tuple) -> tuple[str, str]:
 
 
 # --- daily canary + summary -------------------------------------------------
-def canary_and_summary(now: datetime) -> None:
+def canary_and_summary(now: datetime) -> bool:
+    """Returns False if a push that had to go out could not be delivered."""
     results = []
     ok = False
     for c in CANARIES:
@@ -277,6 +290,7 @@ def canary_and_summary(now: datetime) -> None:
             "high", "rotating_light", email=True)
     else:
         notified = False
+    delivered = ok or notified
     append_log({"time": now.isoformat(timespec="seconds"),
                 "status": "canary_ok" if ok else "canary_fail",
                 "notified": "yes" if notified else "no", "detail": " | ".join(results)})
@@ -292,9 +306,10 @@ def canary_and_summary(now: datetime) -> None:
              f"Canary: {'OK - slot detection works' if ok else 'FAILED'}"]
     if len(recent) < expected - 6:
         lines.append("WARNING: checks are missing - the phone may be pausing Termux.")
-    notify("Termin checker: daily report", "\n".join(lines),
-           "default" if (not ok or len(recent) < expected - 6) else "min", "clipboard",
-           email=True)
+    report_sent = notify("Termin checker: daily report", "\n".join(lines),
+                         "default" if (not ok or len(recent) < expected - 6) else "min",
+                         "clipboard", email=True)
+    return delivered and report_sent
 
 
 # --- main -------------------------------------------------------------------
@@ -316,7 +331,7 @@ def run(force_daily: bool = False) -> int:
                               f"Appointments available: {detail}\nTap to open the booking site.",
                               "urgent", "calendar,rotating_light", email=last is None)
     elif status in ("error", "unknown"):
-        if prev not in ("error", "unknown"):          # only on the first failure
+        if not problem_already_reported(rows):        # once per outage, retried until sent
             should_push = True
             what = ("The page looks different, the site may have changed"
                     if status == "unknown" else "The check failed")
@@ -330,18 +345,29 @@ def run(force_daily: bool = False) -> int:
                 "notified": "yes" if notified else "no", "detail": detail})
     print(f"{now:%Y-%m-%d %H:%M} status={status} notified={notified} ({detail})")
 
-    # Healthchecks: ping ONLY after a check that really worked. Silence or
-    # 60 min of failing checks -> Healthchecks alerts you.
-    if HC_URL and status in ("none", "free"):
+    delivery_failed = should_push and not notified
+
+    if force_daily or (now.hour == DAILY_HOUR and now.minute < 15):
+        if not canary_and_summary(now):
+            delivery_failed = True
+
+    # Healthchecks (independent of ntfy):
+    #  - an alert that had to go out could NOT be delivered -> report "fail" now,
+    #    Healthchecks e-mails you immediately from its own servers
+    #  - check really worked and nothing failed -> normal "I'm alive" ping
+    #  - check failed -> no ping; 60 min of that -> Healthchecks alerts you
+    if HC_URL:
         try:
-            requests.get(HC_URL, timeout=10)
+            if delivery_failed:
+                requests.post(f"{HC_URL}/fail", timeout=10,
+                              data=f"ALERT COULD NOT BE DELIVERED (ntfy down?). "
+                                   f"Check status: {status} - {detail}"[:1000].encode("utf-8"))
+            elif status in ("none", "free"):
+                requests.get(HC_URL, timeout=10)
         except requests.RequestException as e:
             print(f"Healthchecks ping failed: {e}", file=sys.stderr)
 
-    if force_daily or (now.hour == DAILY_HOUR and now.minute < 15):
-        canary_and_summary(now)
-
-    return 1 if should_push and not notified else 0
+    return 1 if delivery_failed else 0
 
 
 def test_free() -> int:
