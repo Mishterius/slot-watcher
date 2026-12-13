@@ -9,8 +9,8 @@ echo "=== Termin checker setup ==="
 mkdir -p "$DIR"
 
 # ---------- settings ----------
-OLD_TOPIC=""; OLD_HC=""; OLD_EMAIL=""
-if [ -f "$DIR/config.env" ]; then . "$DIR/config.env"; OLD_TOPIC="$NTFY_TOPIC"; OLD_HC="$HC_URL"; OLD_EMAIL="$EMAIL"; fi
+OLD_TOPIC=""; OLD_HC=""; OLD_EMAIL=""; OLD_TOKEN=""
+if [ -f "$DIR/config.env" ]; then . "$DIR/config.env"; OLD_TOPIC="$NTFY_TOPIC"; OLD_HC="$HC_URL"; OLD_EMAIL="$EMAIL"; OLD_TOKEN="$NTFY_TOKEN"; fi
 T_DEF="${OLD_TOPIC:-$DEFAULT_TOPIC}"
 read -r -p "ntfy topic [press Enter for $T_DEF]: " IN_TOPIC
 NTFY_TOPIC="${IN_TOPIC:-$T_DEF}"
@@ -19,6 +19,12 @@ HC_URL="${IN_HC:-$OLD_HC}"
 case "$HC_URL" in https://*) ;; *) echo "WARNING: no valid Healthchecks URL - the 'silent for an hour' alert will NOT work."; HC_URL="";; esac
 read -r -p "E-mail for a copy of important alerts (optional) ${OLD_EMAIL:+[Enter keeps $OLD_EMAIL]}: " IN_EMAIL
 EMAIL="${IN_EMAIL:-$OLD_EMAIL}"
+NTFY_TOKEN=""
+if [ -n "$EMAIL" ]; then
+  read -r -p "ntfy.sh access token (tk_...) for e-mail copies ${OLD_TOKEN:+[Enter keeps current]}: " IN_TOKEN
+  NTFY_TOKEN="${IN_TOKEN:-$OLD_TOKEN}"
+  case "$NTFY_TOKEN" in tk_*) ;; *) echo "No token - e-mail copies are OFF (phone pushes still work)."; NTFY_TOKEN="";; esac
+fi
 
 # ---------- packages ----------
 echo; echo ">>> Installing packages (takes a few minutes)..."
@@ -45,6 +51,7 @@ cat > "$DIR/config.env" <<CFG
 NTFY_TOPIC="$NTFY_TOPIC"
 HC_URL="$HC_URL"
 EMAIL="$EMAIL"
+NTFY_TOKEN="$NTFY_TOKEN"
 TERMIN_LOG="$TERMIN_LOG"
 CFG
 
@@ -91,6 +98,7 @@ from bs4 import BeautifulSoup
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "CHANGE-ME-termin-aachen-x7k2q9")
 HC_URL = os.environ.get("HC_URL", "").strip()          # Healthchecks.io ping URL
 EMAIL = os.environ.get("EMAIL", "").strip()            # optional e-mail copy of alerts
+NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "").strip()  # ntfy.sh access token (needed for e-mail)
 LOG_FILE = Path(os.environ.get("TERMIN_LOG") or Path(__file__).with_name("log.csv"))
 REMIND_EVERY = timedelta(minutes=60)   # repeat the "slots free" push this often
 DAILY_HOUR = 20                        # canary + summary at the first run after 20:00
@@ -213,18 +221,32 @@ def last_free_push(rows: list[dict]) -> datetime | None:
 # --- notify -----------------------------------------------------------------
 def notify(title: str, message: str, priority: str = "high", tags: str = "calendar",
            email: bool = False) -> bool:
+    """Push to the phone. Returns True if the PUSH worked. The optional e-mail
+    copy is sent separately afterwards and can never make the push fail."""
     headers = {"Title": title.encode("utf-8"), "Priority": priority,
                "Click": START_URL, "Tags": tags}
-    if email and EMAIL:
-        headers["Email"] = EMAIL
+    ok = False
     try:
         r = requests.post(f"https://ntfy.sh/{NTFY_TOPIC}", data=message.encode("utf-8"),
                           headers=headers, timeout=15)
         r.raise_for_status()
-        return True
+        ok = True
     except requests.RequestException as e:
         print(f"Notification failed: {e}", file=sys.stderr)
-        return False
+
+    if email and EMAIL and NTFY_TOKEN:
+        # ntfy.sh only sends e-mail for logged-in users with a verified address.
+        # Sent to a separate topic so the phone doesn't get the alert twice.
+        try:
+            r = requests.post(f"https://ntfy.sh/{NTFY_TOPIC}-mail",
+                              data=message.encode("utf-8"),
+                              headers={**headers, "Email": EMAIL,
+                                       "Authorization": f"Bearer {NTFY_TOKEN}"},
+                              timeout=15)
+            r.raise_for_status()
+        except requests.RequestException as e:
+            print(f"E-mail copy failed (push unaffected): {e}", file=sys.stderr)
+    return ok
 
 
 def safe_check(concern: int, must_show: tuple) -> tuple[str, str]:
@@ -292,7 +314,7 @@ def run(force_daily: bool = False) -> int:
             should_push = True
             notified = notify("Freier Termin: Ausländeramt RWTH",
                               f"Appointments available: {detail}\nTap to open the booking site.",
-                              "urgent", "calendar,rotating_light", email=True)
+                              "urgent", "calendar,rotating_light", email=last is None)
     elif status in ("error", "unknown"):
         if prev not in ("error", "unknown"):          # only on the first failure
             should_push = True
