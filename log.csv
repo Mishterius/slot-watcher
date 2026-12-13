@@ -1,0 +1,2 @@
+time,status,notified,detail
+2026-12-13T17:45:55+01:00,error,yes,"ReadTimeout: HTTPSConnectionPool(host='termine.staedteregion-aachen.de', port=443): Read timed out. (read timeout=30)"
