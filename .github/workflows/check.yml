@@ -1,0 +1,49 @@
+name: Termin checker
+
+# Triggered every 15 minutes by cron-job.org through the GitHub API.
+# The "Run workflow" button in the Actions tab works too, for manual tests.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # lets the job commit log.csv
+
+concurrency:
+  group: termin-checker   # never run two checks at once
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests beautifulsoup4
+
+      - name: Check for appointments
+        run: python termin_checker.py
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+
+      - name: Save log
+        if: always()
+        run: |
+          git config user.name "termin-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add log.csv
+          git commit -m "check $(TZ=Europe/Berlin date '+%Y-%m-%d %H:%M')" || exit 0
+          for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep 5; done
+
+      # Backstop: anything above broke in a way the script couldn't handle
+      # (crash on import, pip failure, git push failure, ...).
+      - name: Push alert if the run failed
+        if: failure()
+        run: |
+          curl -s -H "Title: Termin checker: run failed" -H "Tags: warning" \
+            -d "GitHub run failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            "https://ntfy.sh/${{ secrets.NTFY_TOPIC }}"
